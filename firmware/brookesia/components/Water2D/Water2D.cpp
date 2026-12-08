@@ -536,7 +536,16 @@ namespace esp_brookesia::apps
         }
 
         if (request_close) {
-            notifyCoreClosed();
+            // notifyCoreClosed() runs the whole Brookesia close path (screen delete, launcher
+            // return) synchronously via lv_obj_send_event. Calling it from this task raced the
+            // LVGL task we just resumed and ran deep LVGL work on this small stack, which
+            // occasionally crashed and rebooted on long-press exit. Defer it to the LVGL task.
+            // The instance is a singleton that is never deleted, so `this` stays valid.
+            bsp_display_lock(-1);
+            lv_async_call([](void *arg) {
+                static_cast<Water2D *>(arg)->notifyCoreClosed();
+            }, this);
+            bsp_display_unlock();
         }
 
         vTaskDelete(NULL);

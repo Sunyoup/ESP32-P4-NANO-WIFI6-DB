@@ -746,3 +746,14 @@ Waveshare ESP32-P4-WIFI6-Touch-LCD-7B factory 펌웨어의 ai-agent 는 다른 �
      "GT911 detected at I2C address 0x5D"
    이더넷 초기화 실패(emac reset timeout)는 이 보드에 PHY 가 없어서 나는 것으로, 원래 있던 동작이다.
  - 5인치 HX8394 로 되돌리려면 위 옵션을 CONFIG_BSP_LCD_TYPE_720_1280_5_INCH_A=y 로 되돌리고 다시 빌드.
+
+== 2D Water 길게 눌러 종료 시 가끔 하늘색 화면 + 재부팅 (같은 날) ==
+ - 증상: 길게 눌러 종료하면 가끔 화면이 하늘색으로 꽉 차고 재부팅됨. 재현이 일정하지 않았다(로그 못 잡음).
+ - 원인(코드 분석): simTask 가 notifyCoreClosed() 를 직접 불렀다. 이 함수는 lv_obj_send_event 로
+   Brookesia 앱 닫기 전체(화면 삭제, 런처 복귀)를 동기 실행한다. 이것이 LVGL 잠금 없이, 방금 재개한
+   LVGL 태스크와 동시에, 8KB 스택의 sim 태스크에서 돌았다 -> 타이밍에 따라 가끔 크래시.
+ - 수정: bsp_display_lock 을 잡고 lv_async_call 로 notifyCoreClosed 를 LVGL 태스크에 넘김.
+   (Water2D 는 싱글턴이라 this 가 계속 유효)
+ - 확인: 수정 후 열기/길게 눌러 종료 11회, 패닉/재부팅 없음(로그 기준). 사용자 확인 10회 정상.
+ - Camera(previewTask), VideoPlayer(play task)도 같은 방식으로 태스크에서 notifyCoreClosed 를 부른다.
+   같은 위험이 있으나 아직 고치지 않았다.

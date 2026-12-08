@@ -45,7 +45,7 @@ namespace esp_brookesia::apps
         static Water2D *_instance;
 
         // Simulation grid: downscaled from the panel resolution, upscaled back onto it by PPA.
-        // 8 divides both 720 and 1280 exactly, so the PPA scale factor is an exact 8.0x with no
+        // 8 divides 720, 800 and 1280 exactly, so the PPA scale factor is an exact 8.0x with no
         // remainder; a non-exact scale left a couple of rows at the bottom un-written on some
         // frames, and since the LCD round-robins 3 physical framebuffers with different stale
         // content there, that showed up as flicker at the very bottom of the screen.
