@@ -727,3 +727,22 @@ Waveshare ESP32-P4-WIFI6-Touch-LCD-7B factory 펌웨어의 ai-agent 는 다른 �
    ESP32-P4-NANO-WIFI6-DB 대비 이더넷만 빠지고, flash 용량이 크고 칩 리비전이 더 높아 성능이 가장 좋음.
    16MB 보드로 되돌리려면 sdkconfig/sdkconfig.defaults 의 CONFIG_ESPTOOLPY_FLASHSIZE 를
    32MB -> 16MB 로 바꾸고 다시 빌드하면 된다(그 외 설정은 바꿀 필요 없음, 위 "32MB 플래시" 항목 참고).
+
+
+########################################################################
+## 추가 기록 (2026-12-08): LCD 교체 - Waveshare 8-DSI-TOUCH-A (800x1280, JD9365)
+########################################################################
+
+ - BSP(components/esp32_p4_nano_wifi6_db)에 이미 있는 옵션을 골랐다. 코드 수정 없음.
+     sdkconfig         : CONFIG_BSP_LCD_TYPE_800_1280_8_INCH_A=y (5인치 HX8394 옵션 해제)
+     sdkconfig.defaults: 10.1인치(10_1_INCH_A) -> 8_INCH_A 로 변경
+   드라이버는 10.1인치와 같은 JD9365 (waveshare/esp_lcd_jd9365 2.0.0, 800x1280 60Hz, DSI 1500Mbps).
+ - 앱(Camera/VideoPlayer/Water2D 등)은 패널 크기를 BSP_LCD_H_RES/V_RES 로 읽으므로 그대로 동작한다.
+   Water2D 격자: 800/8=100, 1280/8=160 으로 정확히 나누어떨어져 GRID_DOWNSCALE=8 그대로 쓴다.
+   (720 기준이던 Water2D.hpp 주석은 갱신하지 않았다.)
+ - 앱 크기 0x757b20, 9MB factory 파티션의 18% 여유.
+ - 부팅 로그 확인 (WIFI6-DB 보드, rev3.2, 32MB):
+     "Install Waveshare 8-DSI-TOUCH-A JD9365 panel", "jd9365: LCD ID: 93 65 04",
+     "GT911 detected at I2C address 0x5D"
+   이더넷 초기화 실패(emac reset timeout)는 이 보드에 PHY 가 없어서 나는 것으로, 원래 있던 동작이다.
+ - 5인치 HX8394 로 되돌리려면 위 옵션을 CONFIG_BSP_LCD_TYPE_720_1280_5_INCH_A=y 로 되돌리고 다시 빌드.
