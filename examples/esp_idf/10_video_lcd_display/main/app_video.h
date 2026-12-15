@@ -57,7 +57,7 @@ esp_err_t app_video_main(i2c_master_bus_handle_t i2c_bus_handle);
  * @return Returns the file descriptor for the opened video device on success;
  *         returns -1 on failure, indicating an error occurred during the operation.
  */
-int app_video_open(char *dev, video_fmt_t init_fmt);
+int app_video_open(const char *dev, video_fmt_t init_fmt);
 
 /**
  * @brief Set up video capture buffers.

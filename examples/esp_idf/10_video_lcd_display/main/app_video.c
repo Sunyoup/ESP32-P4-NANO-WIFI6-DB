@@ -31,6 +31,7 @@ typedef struct {
     uint8_t camera_buf_count;
     uint32_t camera_buf_hes;
     uint32_t camera_buf_ves;
+    uint32_t camera_pixel_format;
     struct v4l2_buffer v4l2_buf;
     uint8_t camera_mem_mode;
     app_video_frame_operation_cb_t user_camera_video_frame_operation_cb;
@@ -44,6 +45,31 @@ static app_video_t app_camera_video;
 
 esp_err_t app_video_main(i2c_master_bus_handle_t i2c_bus_handle)
 {
+#if CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
+    (void)i2c_bus_handle;
+    // USB UVC camera: esp_video installs the USB host library and enumerates the camera itself.
+    static const esp_video_init_usb_uvc_config_t usb_uvc_config = {
+        .uvc = {
+            .uvc_dev_num = 1,
+            .task_stack = 4096,
+            .task_priority = 10,
+            .task_affinity = -1,
+        },
+        .usb = {
+            .init_usb_host_lib = true,
+            .peripheral_map = 0, // default: the high-speed USB OTG peripheral
+            .task_stack = 4096,
+            .task_priority = 11,
+            .task_affinity = -1,
+        },
+    };
+
+    esp_video_init_config_t cam_config = {
+        .usb_uvc = &usb_uvc_config,
+    };
+
+    return esp_video_init(&cam_config);
+#else
     esp_video_init_csi_config_t csi_config[] = {
         {
             .sccb_config = {
@@ -61,9 +87,10 @@ esp_err_t app_video_main(i2c_master_bus_handle_t i2c_bus_handle)
     };
 
     return esp_video_init(&cam_config);
+#endif
 }
 
-int app_video_open(char *dev, video_fmt_t init_fmt)
+int app_video_open(const char *dev, video_fmt_t init_fmt)
 {
     struct v4l2_format default_format;
     struct v4l2_capability capability;
@@ -101,6 +128,7 @@ int app_video_open(char *dev, video_fmt_t init_fmt)
 
     app_camera_video.camera_buf_hes = default_format.fmt.pix.width;
     app_camera_video.camera_buf_ves = default_format.fmt.pix.height;
+    app_camera_video.camera_pixel_format = init_fmt;
 
     if (default_format.fmt.pix.pixelformat != init_fmt) {
         struct v4l2_format format = {
@@ -230,7 +258,10 @@ esp_err_t app_video_get_bufs(int fb_num, void **fb)
 
 uint32_t app_video_get_buf_size(void)
 {
-    uint32_t buf_size = app_camera_video.camera_buf_hes * app_camera_video.camera_buf_ves * (APP_VIDEO_FMT == APP_VIDEO_FMT_RGB565 ? 2 : 3);
+    // RGB565 and packed YUV422 (YUYV, from a USB UVC camera) are 2 bytes per pixel, RGB888 is 3.
+    const uint32_t fmt = app_camera_video.camera_pixel_format;
+    const uint32_t bytes_per_pixel = (fmt == APP_VIDEO_FMT_RGB565 || fmt == V4L2_PIX_FMT_YUYV) ? 2 : 3;
+    uint32_t buf_size = app_camera_video.camera_buf_hes * app_camera_video.camera_buf_ves * bytes_per_pixel;
 
     return buf_size;
 }

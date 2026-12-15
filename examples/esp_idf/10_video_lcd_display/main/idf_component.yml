@@ -5,3 +5,6 @@ dependencies:
     override_path: ../../../../components/esp32_p4_nano_wifi6_db
     rules:
     - if: target in [esp32p4]
+  # LVGL 9.6 deprecates the src/ header paths that esp_lvgl_adapter 0.6.4 still includes, which
+  # IDF 6.1 turns into -Werror=cpp build errors. Stay on the 9.4 line (same as firmware/brookesia).
+  lvgl/lvgl: "~9.4.0"

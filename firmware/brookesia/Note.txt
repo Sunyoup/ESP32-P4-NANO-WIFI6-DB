@@ -757,3 +757,59 @@ Waveshare ESP32-P4-WIFI6-Touch-LCD-7B factory 펌웨어의 ai-agent 는 다른 �
  - 확인: 수정 후 열기/길게 눌러 종료 11회, 패닉/재부팅 없음(로그 기준). 사용자 확인 10회 정상.
  - Camera(previewTask), VideoPlayer(play task)도 같은 방식으로 태스크에서 notifyCoreClosed 를 부른다.
    같은 위험이 있으나 아직 고치지 않았다.
+
+
+########################################################################
+## 추가 기록 (2026-12-15): USB UVC 카메라 (NOVOMAX NC-150) -> LCD 표시 (브랜치: usb-uvc-camera)
+##   2DWater 에서 분기. 작업은 examples/esp_idf/09, 10 예제에서 했고 brookesia 는 건드리지 않았다.
+########################################################################
+
+== 카메라 (PC 에서 lsusb -v 로 확인) ==
+ - USB ID 1908:2310 "USB2.0 PC CAMERA" (Generic). UVC 1.0 + USB 마이크. High-speed(480Mbps), 256mA.
+ - 영상 형식은 YUY2(YUYV, 비압축)만 있다. MJPEG 없음. 640x480/352x288/320x240/176x144/160x120, 30 또는 15fps.
+   판매처의 "130만 화소"와 달리 영상은 640x480 이 최대.
+ - 등시성 전송 대역 설정이 하나뿐(3x1024 = 3072 바이트, 고대역). P4 USB 호스트가 받아들였다.
+ - 실제 FPS 는 설정(30fps)보다 낮다: 대개 8.2fps, 밝은 곳에서 10~20fps 로 오른다(노출 시간 때문으로 추정).
+
+== 이 카메라를 쓰려면 필요한 설정 (09, 10 공통) ==
+ - CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=2048
+   설정 디스크립터(UVC+오디오)가 기본 256 바이트보다 커서 "Configuration descriptor larger than
+   control transfer max length" 로 인식 실패했다.
+ - CONFIG_UVC_CHECK_PAYLOAD_HEADER_EOH=n
+   카메라가 UVC 페이로드 헤더의 EOH 비트를 안 켠다. 검사가 켜져 있으면 패킷이 전부 버려진다("EOH bit not set").
+ - CONFIG_USB_UVC_VIDEO_DEVICE_URB_SIZE=49152 (기본 10240)
+   "Enqueue URB error: ESP_ERR_INVALID_STATE" 로 전송이 멈추는 현상을 쫓다가 늘린 값. 이 값으로 바꾼 뒤에는
+   재현되지 않았지만 원인은 확인하지 못했다(3번 중 2번 발생, 모두 스트림 시작 약 0.7초 뒤). 필요한 값인지 미확인.
+
+== 10_video_lcd_display: USB 카메라 -> 8인치 LCD ==
+ - 빌드: idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.p4_wifi6_db_uvc" build  (IDF 6.1)
+ - CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE 가 켜져 있을 때만 UVC 경로를 쓴다(아니면 원래 MIPI 동작).
+ - PPA 한 번으로 YUYV -> RGB565 변환 + 회전 + 비율 유지 확대 + 가운데 배치.
+   IDF 6.1 PPA SRM 입력은 PPA_SRM_COLOR_MODE_YUV422_YUYV 를 직접 받는다(폭/x 오프셋은 짝수여야 함).
+   yuv_range=LIMIT, yuv_std=BT601 로 설정. 색 정상 확인.
+ - 회전: UVC_PPA_ROTATE_ANGLE (main.c). 현재 PPA_SRM_ROTATION_ANGLE_90 (반시계=왼쪽으로 90도, 사용자 요청).
+   640x480 -> 780x1040 at (10,120), 배율 1.625. 배율은 1/16 단위라 800 폭을 꽉 채우지 못한다(1.6875 는 810 > 800).
+   회전 없이(_0) 쓰면 800x600 at (0,340).
+ - 1초마다 "Camera FPS: x.x" 로그.
+ - 빌드 문제와 해결
+     * 부트로더 0x6140 > 0x6000: partitions.csv 가 nvs 를 0xb000 에 고정해서 테이블을 못 옮긴다.
+       CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y 로 0x5690 으로 줄였다.
+     * LVGL 9.6.0 이 풀리면 esp_lvgl_adapter 0.6.4 의 옛 src/ 헤더 include 가 -Werror=cpp 로 깨진다.
+       main/idf_component.yml 에 lvgl/lvgl "~9.4.0" 고정(brookesia 와 같은 9.4.0). 버전을 바꾸면 sdkconfig 도 지울 것
+       (9.6 용 sdkconfig 가 남으면 LV_ASSERT_HANDLER_INCLUDE 가 빈 값이 되어 컴파일 실패).
+     * BSP(esp32_p4_nano_wifi6_db.c)가 CSI 설정 타입을 조건 없이 써서 MIPI CSI 를 끄면 컴파일이 안 된다.
+       그래서 MIPI CSI 지원은 켜 둔다(앱이 CSI 설정을 안 넘기므로 MIPI 센서는 초기화되지 않음).
+ - "id=980915/980914 is not supported" 로그는 예제가 MIPI 용 VFLIP/HFLIP 을 요청한 것. UVC 에서는 무시됨.
+ - MIPI 모드로 다시 빌드해서 확인하지는 않았다.
+
+== 09_simple_video_server: Wi-Fi 스트리밍으로 시험 ==
+ - 빌드: sdkconfig.defaults;sdkconfig.defaults.p4_wifi6_db_uvc;sdkconfig.defaults.wifi_secret
+   wifi_secret 은 SSID/비밀번호 파일로 .git/info/exclude 에 넣어 커밋하지 않는다.
+ - 하드웨어 JPEG 인코더 경로(example_encoder.c)에 YUYV 가 없어서 소프트웨어 인코더(esp_new_jpeg)를 쓴다.
+ - 브라우저 http://<보드IP>/ 에서 확인. 약 8.6fps. 페이지의 "30 fps" 는 카메라 설정값을 그대로 보여 주는 것이다.
+ - 이 예제는 HTTP 요청이 올 때만 프레임을 꺼낸다. 요청이 없으면 버퍼가 다 차서 새 프레임이 버려지는 것이 정상.
+ - 이 예제는 시리얼 포트를 열면 보드가 리셋된다(로그 받을 때 주의).
+
+== 남은 것 ==
+ - "Enqueue URB error" 원인 미확인.
+ - Brookesia Camera 앱에 USB 카메라 입력 추가(필요하면).

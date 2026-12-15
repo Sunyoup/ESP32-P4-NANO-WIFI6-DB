@@ -1,0 +1,21 @@
+# ESP32-P4-WIFI6-DB (rev3.2, 32MB flash) + 8-DSI-TOUCH-A LCD + USB UVC camera (NOVOMAX NC-150)
+# Build: idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.p4_wifi6_db_uvc" build
+CONFIG_ESP32P4_REV_MIN_301=y
+CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y
+CONFIG_SPIRAM_MODE_HEX=y
+CONFIG_BSP_LCD_TYPE_800_1280_8_INCH_A=y
+CONFIG_BSP_LCD_COLOR_FORMAT_RGB565=y
+
+# Camera: USB UVC. MIPI CSI support stays enabled only because the BSP's camera helper uses the
+# CSI config types unconditionally; app_video_main() passes no CSI config in UVC mode, so no MIPI
+# sensor is initialized.
+CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE=y
+# The camera's config descriptor (UVC + audio) exceeds the 256-byte default
+CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=2048
+# The camera never sets the EOH bit in UVC payload headers; with the check on, every packet is dropped
+CONFIG_UVC_CHECK_PAYLOAD_HEADER_EOH=n
+CONFIG_USB_UVC_VIDEO_DEVICE_URB_SIZE=49152
+
+# The IDF 6.1 bootloader (0x6140) overflows the 0x6000 slot before the 0x8000 partition table;
+# partitions.csv pins nvs at 0xb000, so shrink the bootloader instead of moving the table.
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
