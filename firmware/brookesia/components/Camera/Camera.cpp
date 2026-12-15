@@ -37,6 +37,13 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#if CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
+// esp_video's ESP_VIDEO_USB_UVC_DEVICE_NAME() declares this array inside a statement expression, which
+// inside a C++ namespace would name a namespaced (mangled) symbol. Declare it once here with C linkage.
+extern "C" const char *esp_video_usb_uvc_device_name[];
+#define CAMERA_UVC_DEVICE_NAME (esp_video_usb_uvc_device_name[0])
+#endif
+
 #ifdef ESP_UTILS_LOG_TAG
 #undef ESP_UTILS_LOG_TAG
 #endif
@@ -533,8 +540,31 @@ namespace esp_brookesia::apps
             },
         };
 
+#if CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
+        // USB UVC camera on the high-speed USB OTG port. esp_video installs the USB host library.
+        // A missing MIPI sensor is not an error for esp_video_init, so both sources can be set up together.
+        static const esp_video_init_usb_uvc_config_t usb_uvc_config = {
+            .uvc = {
+                .uvc_dev_num = 1,
+                .task_stack = 4096,
+                .task_priority = 10,
+                .task_affinity = -1,
+            },
+            .usb = {
+                .init_usb_host_lib = true,
+                .peripheral_map = 0,
+                .task_stack = 4096,
+                .task_priority = 11,
+                .task_affinity = -1,
+            },
+        };
+#endif
+
         esp_video_init_config_t cam_config = {
             .csi = csi_config,
+#if CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
+            .usb_uvc = &usb_uvc_config,
+#endif
         };
 
         esp_err_t ret = esp_video_init(&cam_config);
@@ -547,11 +577,68 @@ namespace esp_brookesia::apps
         return ret;
     }
 
+    esp_err_t Camera::openUsbVideoDevice()
+    {
+#if CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
+        // Blocks up to CONFIG_USB_UVC_INIT_TIMEOUT_MS when no USB camera is attached.
+        int fd = open(CAMERA_UVC_DEVICE_NAME, O_RDONLY);
+        if (fd < 0) {
+            ESP_LOGI(ESP_UTILS_LOG_TAG, "No USB camera, using the MIPI camera");
+            return ESP_ERR_NOT_FOUND;
+        }
+
+        struct v4l2_format format = {};
+        format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        if (ioctl(fd, VIDIOC_G_FMT, &format) != 0) {
+            ESP_LOGE(ESP_UTILS_LOG_TAG, "USB camera VIDIOC_G_FMT failed");
+            ::close(fd);
+            return ESP_FAIL;
+        }
+
+        // The preview path takes packed YUV422 (YUYV) from UVC cameras; PPA converts it to the panel format.
+        if (format.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV) {
+            const uint32_t width = format.fmt.pix.width;
+            const uint32_t height = format.fmt.pix.height;
+            memset(&format, 0, sizeof(format));
+            format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            format.fmt.pix.width = width;
+            format.fmt.pix.height = height;
+            format.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+            if (ioctl(fd, VIDIOC_S_FMT, &format) != 0 || format.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV) {
+                ESP_LOGW(ESP_UTILS_LOG_TAG, "USB camera does not offer YUYV, using the MIPI camera");
+                ::close(fd);
+                return ESP_ERR_NOT_SUPPORTED;
+            }
+        }
+
+        _video_fd = fd;
+        _source_usb = true;
+        _camera_width = format.fmt.pix.width;
+        _camera_height = format.fmt.pix.height;
+        _camera_buffer_size = _camera_width * _camera_height * 2; // YUYV: 2 bytes per pixel
+        ESP_LOGI(ESP_UTILS_LOG_TAG, "USB camera format: %" PRIu32 "x%" PRIu32 " YUYV", _camera_width, _camera_height);
+        return ESP_OK;
+#else
+        return ESP_ERR_NOT_SUPPORTED;
+#endif
+    }
+
     esp_err_t Camera::openVideoDevice()
     {
         if (_video_fd >= 0) {
             return ESP_OK;
         }
+
+        // Prefer a USB camera when one is plugged in; otherwise use the MIPI sensor.
+        if (openUsbVideoDevice() == ESP_OK) {
+            return ESP_OK;
+        }
+        return openMipiVideoDevice();
+    }
+
+    esp_err_t Camera::openMipiVideoDevice()
+    {
+        _source_usb = false;
 
         _video_fd = open(ESP_VIDEO_MIPI_CSI_DEVICE_NAME, O_RDONLY);
         if (_video_fd < 0) {
@@ -738,7 +825,7 @@ namespace esp_brookesia::apps
         _touch_active = false;
     }
 
-    void Camera::releaseCameraBuffers()
+    void Camera::freeCameraBuffers()
     {
         for (int i = 0; i < CAMERA_BUFFER_COUNT; i++) {
             if (_camera_buffers[i]) {
@@ -747,6 +834,11 @@ namespace esp_brookesia::apps
             }
             _camera_buffer_lengths[i] = 0;
         }
+    }
+
+    void Camera::releaseCameraBuffers()
+    {
+        freeCameraBuffers();
 
         if (_video_fd >= 0) {
             ::close(_video_fd);
@@ -762,15 +854,30 @@ namespace esp_brookesia::apps
 
         esp_lcd_touch_read_data(_touch_handle);
 
-        esp_lcd_touch_point_data_t points[1] = {};
+        esp_lcd_touch_point_data_t points[2] = {};
         uint8_t point_num = 0;
-        esp_err_t ret = esp_lcd_touch_get_data(_touch_handle, points, &point_num, 1);
+        esp_err_t ret = esp_lcd_touch_get_data(_touch_handle, points, &point_num, 2);
 
         if (ret != ESP_OK || point_num == 0) {
             // Finger lifted: a short touch without much movement counts as a tap
-            TouchGesture gesture = (_touch_active && _touch_tap_candidate) ? TouchGesture::Tap : TouchGesture::None;
+            TouchGesture gesture = (_touch_active && _touch_tap_candidate && !_touch_multi) ? TouchGesture::Tap : TouchGesture::None;
             _touch_active = false;
+            _touch_multi = false;
             return gesture;
+        }
+
+        if (_touch_multi) {
+            // Already handled as a two-finger tap. Point slots shift when one finger lifts first, which
+            // would otherwise look like a big jump (a swipe-exit), so ignore everything until release.
+            return TouchGesture::None;
+        }
+
+        if (point_num >= 2) {
+            // Fingers rarely land in the same scan, so this also fires when a second finger joins a touch
+            _touch_active = true;
+            _touch_multi = true;
+            _touch_tap_candidate = false;
+            return TouchGesture::TwoFingerTap;
         }
 
         if (!_touch_active) {
@@ -941,6 +1048,19 @@ namespace esp_brookesia::apps
     }
 
     // Draw the mode tag and the latest results onto the LCD frame before it is blitted.
+    // "USB" or "CSI" in the bottom-left corner of the portrait panel, rotated like the object labels, so it
+    // reads in the top-left corner when the board is turned to view the (rotated) preview.
+    void Camera::drawCameraSourceTag(uint16_t *lcd_buf, uint32_t width, uint32_t height)
+    {
+        const int w = static_cast<int>(width);
+        const int h = static_cast<int>(height);
+        const int margin = 8;
+        const int label_h = lv_font_montserrat_30.line_height + 2;
+        // drawLabel() places the label left of a box (x = box_x1 - label_h - 2) and ending at its bottom edge,
+        // so describe a box whose left/bottom edges put the label at the corner.
+        drawLabel(lcd_buf, w, h, margin + label_h + 2, 0, 0, h - margin, _source_usb ? "USB" : "CSI");
+    }
+
     void Camera::drawDetectResults(uint16_t *lcd_buf, uint32_t width, uint32_t height)
     {
         const int w = static_cast<int>(width);
@@ -998,7 +1118,10 @@ namespace esp_brookesia::apps
         const uint32_t fit_w = rotate ? display_h : display_w;
         const uint32_t fit_h = rotate ? display_w : display_h;
         CoverCropConfig crop = computeCoverCrop(_camera_width, _camera_height, fit_w, fit_h);
-        applyCropAdjust(crop, _camera_width, _camera_height, fit_w, fit_h);
+        if (!_source_usb) {
+            // The zoom/shift values are tuned for the OV5647 module's lens, not for USB cameras.
+            applyCropAdjust(crop, _camera_width, _camera_height, fit_w, fit_h);
+        }
 
         ppa_srm_oper_config_t srm_config = {};
         srm_config.in.buffer = _camera_buffers[v4l2_buf.index];
@@ -1009,6 +1132,14 @@ namespace esp_brookesia::apps
         srm_config.in.block_offset_x = crop.offset_x;
         srm_config.in.block_offset_y = crop.offset_y;
         srm_config.in.srm_cm = CAMERA_PPA_COLOR_MODE;
+        if (_source_usb) {
+            srm_config.in.srm_cm = PPA_SRM_COLOR_MODE_YUV422_YUYV;
+            srm_config.in.yuv_range = PPA_COLOR_RANGE_LIMIT;
+            srm_config.in.yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601;
+            // YUV422 input needs an even block width and x offset
+            srm_config.in.block_w &= ~1u;
+            srm_config.in.block_offset_x &= ~1u;
+        }
 
         srm_config.out.buffer = _lcd_buffers[buffer_index];
         srm_config.out.buffer_size = ALIGN_UP(display_w * display_h * CAMERA_BYTES_PER_PIXEL, _data_cache_line_size);
@@ -1028,11 +1159,14 @@ namespace esp_brookesia::apps
         srm_config.mode = PPA_TRANS_MODE_BLOCKING;
 
         esp_err_t ret = ppa_do_scale_rotate_mirror(_ppa_srm_handle, &srm_config);
-        if (ret == ESP_OK && _detect_mode != DetectMode::None) {
+        if (ret == ESP_OK) {
             uint16_t *lcd_buf = static_cast<uint16_t *>(_lcd_buffers[buffer_index]);
-            // Copy first, so the overlay drawn below is not fed back to the detector
-            submitFrameForDetect(lcd_buf, display_w, display_h);
-            drawDetectResults(lcd_buf, display_w, display_h);
+            if (_detect_mode != DetectMode::None) {
+                // Copy first, so the overlays drawn below are not fed back to the detector
+                submitFrameForDetect(lcd_buf, display_w, display_h);
+                drawDetectResults(lcd_buf, display_w, display_h);
+            }
+            drawCameraSourceTag(lcd_buf, display_w, display_h);
             esp_cache_msync(lcd_buf, ALIGN_UP(display_w * display_h * CAMERA_BYTES_PER_PIXEL, _data_cache_line_size), ESP_CACHE_MSYNC_FLAG_DIR_C2M);
         }
         if (ret == ESP_OK && _dummy_enabled) {
@@ -1054,6 +1188,47 @@ namespace esp_brookesia::apps
         }
 
         return ret;
+    }
+
+    // Two-finger tap: switch between the USB UVC camera and the MIPI sensor. Runs on the preview task.
+    // If the other camera cannot be opened (not attached), the current one is restarted unchanged.
+    esp_err_t Camera::switchCameraSource()
+    {
+#if CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
+        const int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        ioctl(_video_fd, VIDIOC_STREAMOFF, &type);
+        freeCameraBuffers();
+
+        const int old_fd = _video_fd;
+        const bool old_usb = _source_usb;
+        const uint32_t old_w = _camera_width;
+        const uint32_t old_h = _camera_height;
+        const size_t old_size = _camera_buffer_size;
+
+        _video_fd = -1;
+        esp_err_t ret = old_usb ? openMipiVideoDevice() : openUsbVideoDevice();
+        if (ret == ESP_OK) {
+            ::close(old_fd);
+            ESP_LOGI(ESP_UTILS_LOG_TAG, "Switched to the %s camera", _source_usb ? "USB" : "MIPI");
+        } else {
+            ESP_LOGW(ESP_UTILS_LOG_TAG, "%s camera not available, staying on the %s camera",
+                     old_usb ? "MIPI" : "USB", old_usb ? "USB" : "MIPI");
+            _video_fd = old_fd;
+            _source_usb = old_usb;
+            _camera_width = old_w;
+            _camera_height = old_h;
+            _camera_buffer_size = old_size;
+        }
+
+        ESP_RETURN_ON_ERROR(setupCameraBuffers(), ESP_UTILS_LOG_TAG, "Camera buffer setup after switch failed");
+        if (ioctl(_video_fd, VIDIOC_STREAMON, &type) != 0) {
+            ESP_LOGE(ESP_UTILS_LOG_TAG, "VIDIOC_STREAMON after switch failed");
+            return ESP_FAIL;
+        }
+        return ESP_OK;
+#else
+        return ESP_OK; // only one camera source is built in
+#endif
     }
 
     void Camera::previewTask()
@@ -1086,6 +1261,8 @@ namespace esp_brookesia::apps
                 _preview_running = false;
             } else if (gesture == TouchGesture::Tap) {
                 cycleDetectMode();
+            } else if (gesture == TouchGesture::TwoFingerTap) {
+                ret = switchCameraSource();
             } else if (gesture == TouchGesture::LongPress) {
                 uint16_t *shot = static_cast<uint16_t *>(_lcd_buffers[_last_lcd_index]);
                 const size_t shot_bytes = ALIGN_UP(BSP_LCD_H_RES * BSP_LCD_V_RES * CAMERA_BYTES_PER_PIXEL, _data_cache_line_size);

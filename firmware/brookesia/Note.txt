@@ -810,6 +810,29 @@ Waveshare ESP32-P4-WIFI6-Touch-LCD-7B factory 펌웨어의 ai-agent 는 다른 �
  - 이 예제는 HTTP 요청이 올 때만 프레임을 꺼낸다. 요청이 없으면 버퍼가 다 차서 새 프레임이 버려지는 것이 정상.
  - 이 예제는 시리얼 포트를 열면 보드가 리셋된다(로그 받을 때 주의).
 
+== 09/10 예제의 카메라 선택은 설정 파일로 정해진다 ==
+ - sdkconfig.defaults.p4_wifi6_db_uvc 를 넣어 빌드하면 USB 카메라 전용, 빼고 "idf.py build" 하면 원래(MIPI CSI) 예제.
+   실행 중 전환 기능은 없다. 둘 사이를 바꿀 때는 sdkconfig 를 지우고 빌드할 것(남은 값이 그대로 쓰인다).
+ - 09: USB 설정 파일이 MIPI CSI 를 끈다(EXAMPLE_ENABLE_MIPI_CSI_CAM_SENSOR=n). 원래 코드는 켜진 카메라마다
+   스트림을 만들므로 둘 다 켜면 동시 송출이 될 수도 있지만 시험 안 함.
+ - 10: UVC 가 켜지면 코드가 USB 카메라만 연다. CSI 는 BSP 때문에 컴파일만 되고 초기화되지 않는다.
+ - 이 설명을 각 sdkconfig.defaults.p4_wifi6_db_uvc 머리말과 소스(09 simple_video_server_example.c 의 config[],
+   10 main.c 의 APP_CAM_DEV_NAME 위)에도 적어 두었다.
+
+== Brookesia Camera 앱: USB 카메라 입력 ==
+ - sdkconfig.defaults 에 UVC 켜기 + 위 3가지 카메라 설정 + CONFIG_USB_UVC_INIT_TIMEOUT_MS=1500 추가.
+   (sdkconfig 는 gitignore 라 직접도 고쳤다)
+ - esp_video_init 에 csi 와 usb_uvc 설정을 같이 넘긴다. MIPI 센서가 없어도 esp_video_init 은 실패하지 않는다.
+ - 앱을 열 때 USB 카메라를 먼저 열어 보고(없으면 최대 1.5초 대기), 없으면 MIPI(OV5647).
+ - USB 는 YUYV 640x480 그대로 받고 PPA 가 YUV422_YUYV(LIMIT, BT601) -> RGB565 + 90도 회전 + 화면 채우기.
+   폭/x 오프셋은 짝수로 맞춘다. CAMERA_CROP_SHIFT_X/ZOOM(OV5647 렌즈 보정)은 USB 에 적용하지 않는다.
+ - 두 손가락 탭(TwoFingerTap)으로 USB <-> CSI 전환: STREAMOFF, 버퍼 해제, 다른 쪽 열기, 버퍼 재설정, STREAMON.
+   다른 쪽이 없으면 원래 카메라로 다시 시작. 두 손가락 터치는 다 뗄 때까지 다른 동작(탭/스와이프 종료)을 무시
+   (한 손가락을 먼저 떼면 좌표 슬롯이 바뀌어 스와이프로 오판되기 때문).
+ - 화면 구석(패널 왼쪽 아래 = 보드를 돌려 보면 왼쪽 위)에 "USB"/"CSI" 라벨. 검출기 입력 복사 뒤에 그린다.
+ - 얼굴/보행자/사물 검출, 스크린샷 모두 USB 에서 동작 확인. 얼굴 검출 18~23ms.
+ - 미확인: 앱 사용 중 USB 카메라를 뽑는 경우(영상이 멈출 수 있음, 앱 재실행으로 복구 예상).
+
 == 남은 것 ==
  - "Enqueue URB error" 원인 미확인.
- - Brookesia Camera 앱에 USB 카메라 입력 추가(필요하면).
+ - Camera(previewTask)/VideoPlayer 의 notifyCoreClosed 를 태스크에서 직접 부르는 문제(Water2D 처럼 lv_async_call 로).

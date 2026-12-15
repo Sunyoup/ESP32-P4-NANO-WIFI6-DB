@@ -61,6 +61,7 @@ namespace esp_brookesia::apps
             Tap,
             LongPress,
             SwipeExit,
+            TwoFingerTap,   // switch between the USB and MIPI cameras
         };
 
         struct DetectedObject {
@@ -83,11 +84,13 @@ namespace esp_brookesia::apps
         TaskHandle_t _close_wait_task = nullptr;
         int _video_fd = -1;
         bool _video_driver_initialized = false;
+        bool _source_usb = false;          // current frames come from a USB UVC camera (YUYV), not the MIPI sensor
         bool _preview_running = false;
         bool _dummy_enabled = false;
         bool _lvgl_paused = false;
         bool _touch_active = false;
         bool _touch_tap_candidate = false;
+        bool _touch_multi = false;         // a second finger joined this touch; ignore it until all fingers lift
         int64_t _touch_start_us = 0;
         int _last_lcd_index = 0;           // LCD buffer written by the last frame
         uint16_t _touch_start_x = 0;
@@ -119,6 +122,11 @@ namespace esp_brookesia::apps
         void requestStopPreview();
         esp_err_t initVideoDriver();
         esp_err_t openVideoDevice();
+        esp_err_t openUsbVideoDevice();
+        esp_err_t openMipiVideoDevice();
+        esp_err_t switchCameraSource();
+        void freeCameraBuffers();
+        void drawCameraSourceTag(uint16_t *lcd_buf, uint32_t width, uint32_t height);
         esp_err_t setupCameraBuffers();
         esp_err_t startDummyPreview();
         void stopDummyPreview();

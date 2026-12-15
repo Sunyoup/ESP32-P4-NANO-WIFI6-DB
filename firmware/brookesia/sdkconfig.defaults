@@ -117,3 +117,14 @@ CONFIG_PEDESTRIAN_DETECT_MODEL_IN_SDCARD=y
 # COCO object detect (YOLO11n 320) model is read from the SD card (/sdcard/models/p4/)
 CONFIG_COCO_DETECT_MODEL_IN_SDCARD=y
 CONFIG_COCO_DETECT_YOLO11N_320_S8_V1=y
+
+# USB UVC camera input for the Camera app (preferred over the MIPI OV5647 when plugged in).
+# Tested with NOVOMAX NC-150 (1908:2310, YUY2 640x480); see Note.txt.
+CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE=y
+# Its config descriptor (UVC + audio) exceeds the 256-byte default
+CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=2048
+# It never sets the EOH bit in UVC payload headers; with the check on, every packet is dropped
+CONFIG_UVC_CHECK_PAYLOAD_HEADER_EOH=n
+CONFIG_USB_UVC_VIDEO_DEVICE_URB_SIZE=49152
+# Opening the UVC device waits this long when no USB camera is attached, before falling back to MIPI
+CONFIG_USB_UVC_INIT_TIMEOUT_MS=1500
