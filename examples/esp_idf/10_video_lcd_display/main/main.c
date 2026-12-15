@@ -39,6 +39,13 @@
 
 #define ALIGN_UP(num, align) (((num) + ((align) - 1)) & ~((align) - 1))
 
+// Camera source is fixed at build time by the sdkconfig defaults:
+//   idf.py build
+//       -> MIPI CSI camera (OV5647), the original example
+//   idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.p4_wifi6_db_uvc" build
+//       -> USB UVC camera only (ESP32-P4-WIFI6-DB + 8-DSI-TOUCH-A LCD). CSI stays compiled in (the BSP
+//          needs its types) but is never initialized, so there is no switching between the two.
+// Delete sdkconfig before changing between them, or the old values stay in effect.
 #if CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
 // USB UVC camera (e.g. NOVOMAX NC-150, YUY2 only): PPA converts YUYV -> RGB565, scales the frame
 // to fit the panel keeping its aspect ratio and centers it.

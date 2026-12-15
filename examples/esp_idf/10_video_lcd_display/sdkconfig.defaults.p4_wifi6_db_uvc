@@ -1,5 +1,7 @@
 # ESP32-P4-WIFI6-DB (rev3.2, 32MB flash) + 8-DSI-TOUCH-A LCD + USB UVC camera (NOVOMAX NC-150)
 # Build: idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.p4_wifi6_db_uvc" build
+# With this file the example shows the USB camera only; without it (plain "idf.py build") it uses the
+# MIPI CSI camera as upstream. There is no run-time switching. Delete sdkconfig when changing between them.
 CONFIG_ESP32P4_REV_MIN_301=y
 CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y
 CONFIG_SPIRAM_MODE_HEX=y

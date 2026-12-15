@@ -831,6 +831,10 @@ void app_main(void)
      */
     ESP_ERROR_CHECK(example_connect());
 
+    /* Each enabled camera gets its own stream. With sdkconfig.defaults.p4_wifi6_db_uvc (ESP32-P4-WIFI6-DB +
+     * USB UVC camera) MIPI CSI is disabled, so only the USB camera is served; without that file the example
+     * uses the MIPI CSI camera as upstream. Delete sdkconfig when changing between them.
+     */
     web_cam_video_config_t config[] = {
 #if EXAMPLE_ENABLE_MIPI_CSI_CAM_SENSOR
         {

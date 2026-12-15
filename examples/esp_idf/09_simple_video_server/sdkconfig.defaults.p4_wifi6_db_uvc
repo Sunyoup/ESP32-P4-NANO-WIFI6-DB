@@ -3,6 +3,8 @@
 #   CONFIG_EXAMPLE_WIFI_SSID="..."
 #   CONFIG_EXAMPLE_WIFI_PASSWORD="..."
 # Build: idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.p4_wifi6_db_uvc;sdkconfig.defaults.wifi_secret" build
+# With this file only the USB camera is served (MIPI CSI is turned off below); without it the example uses
+# the MIPI CSI camera as upstream. Delete sdkconfig when changing between them.
 CONFIG_ESP32P4_REV_MIN_301=y
 CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y
 CONFIG_PARTITION_TABLE_OFFSET=0x10000
