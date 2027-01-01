@@ -18,6 +18,8 @@ class HumanFaceDetect;
 class PedestrianDetect;
 class COCODetect;
 
+struct jpeg_decoder_t; // driver/jpeg_decode.h handle type
+
 namespace esp_brookesia::apps
 {
 
@@ -84,7 +86,11 @@ namespace esp_brookesia::apps
         TaskHandle_t _close_wait_task = nullptr;
         int _video_fd = -1;
         bool _video_driver_initialized = false;
-        bool _source_usb = false;          // current frames come from a USB UVC camera (YUYV), not the MIPI sensor
+        bool _source_usb = false;          // current frames come from a USB UVC camera, not the MIPI sensor
+        bool _source_jpeg = false;         // the USB camera sends MJPEG (decoded by the hardware JPEG decoder), not YUYV
+        ::jpeg_decoder_t *_jpeg_decoder = nullptr;
+        void *_jpeg_out_buffer = nullptr;  // decoded MJPEG frame, the PPA input
+        size_t _jpeg_out_size = 0;
         bool _preview_running = false;
         bool _dummy_enabled = false;
         bool _lvgl_paused = false;
@@ -93,6 +99,7 @@ namespace esp_brookesia::apps
         bool _touch_multi = false;         // a second finger joined this touch; ignore it until all fingers lift
         int64_t _touch_start_us = 0;
         int _last_lcd_index = 0;           // LCD buffer written by the last frame
+        uint32_t _lcd_cleared_mask = 0;    // LCD buffers blanked since the camera source was (re)opened
         uint16_t _touch_start_x = 0;
         uint16_t _touch_start_y = 0;
         uint32_t _camera_width = 0;
@@ -126,6 +133,8 @@ namespace esp_brookesia::apps
         esp_err_t openMipiVideoDevice();
         esp_err_t switchCameraSource();
         void freeCameraBuffers();
+        esp_err_t prepareJpegDecoder(uint32_t width, uint32_t height);
+        void releaseJpegDecoder();
         void drawCameraSourceTag(uint16_t *lcd_buf, uint32_t width, uint32_t height);
         esp_err_t setupCameraBuffers();
         esp_err_t startDummyPreview();

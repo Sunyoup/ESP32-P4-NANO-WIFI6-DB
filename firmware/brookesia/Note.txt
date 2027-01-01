@@ -833,6 +833,29 @@ Waveshare ESP32-P4-WIFI6-Touch-LCD-7B factory 펌웨어의 ai-agent 는 다른 �
  - 얼굴/보행자/사물 검출, 스크린샷 모두 USB 에서 동작 확인. 얼굴 검출 18~23ms.
  - 미확인: 앱 사용 중 USB 카메라를 뽑는 경우(영상이 멈출 수 있음, 앱 재실행으로 복구 예상).
 
+== 두 번째 USB 카메라: ESP32-USB-720 (MJPEG 전용) ==
+ - 자료: /data/MCUWorld/ESP32Boards/ESP32-USB-720/ (References.txt, 제품 사진). Type-C 미니 보드, 1MP, 65도, 5V.
+ - 보드에서 본 목록: JPEG(MJPEG) 1280x720 / 800x480 / 640x480 / 480x320 만 있다. YUYV 없음.
+   판매 자료의 "YUV / MJPEG" 와 다르다.
+ - USB full-speed(12Mbps)로 붙고 bulk 전송(MPS 64)을 쓴다. 카메라 기본값은 1280x720@15fps.
+ - 처음에 Camera 앱이 못 쓴 이유: esp_video UVC 드라이버는 카메라 목록에 정확히 있는 형식+해상도만
+   S_FMT 로 받는다(아니면 ESP_ERR_INVALID_ARG=0x102). 앱은 기본 해상도에 YUYV 만 바꿔 요청했다.
+ - 고친 것(Camera.cpp openUsbVideoDevice)
+     * VIDIOC_ENUM_FMT + VIDIOC_ENUM_FRAMESIZES 로 목록을 읽어 "USB camera offers ..." 로그로 남긴다.
+     * 1280x720 이하에서 가장 큰 YUYV 를 고르고, YUYV 가 없으면 가장 큰 MJPEG 를 고른다.
+     * MJPEG: P4 하드웨어 JPEG 디코더(driver/jpeg_decode.h, esp_driver_jpeg)로 프레임마다 RGB565 로 푼 뒤
+       PPA 로 회전/확대. rgb_order=BGR, BT601 로 색 정상. 출력 버퍼는 jpeg_alloc_decoder_mem, 16 배수 패딩 고려.
+       디코더는 앱을 닫을 때 해제(소스 전환 때는 유지). 디코드 실패 프레임은 버리고 계속한다.
+     * VideoPlayer 는 소프트웨어 디코더(esp_new_jpeg)를 쓴다. 카메라는 검출과 CPU 를 나눠 써야 해서 하드웨어 디코더로 했다.
+ - 가끔 "uvc-bulk: invalid UVC payload header" / "jpeg.decoder: the number of data units ..." 가 나온다(깨진 프레임).
+ - 화면이 꽉 차지 않고 가장자리가 깜박이던 문제
+     * 720x1280(회전 후)을 800 폭에 채우려면 1.111배인데 PPA 는 배율을 1/16 단위로 내림해서 1.0625배가 되어
+       약 35px 가 비었다. 비는 곳에 LCD 버퍼마다 옛 화면이 남아 있어 버퍼가 돌 때 깜박였다.
+     * quantizeCropScale(): 배율을 1/16 단위로 올림(1.125)하고 그만큼 crop 을 줄인다. 가장자리 1px 정도 남을 수 있음.
+     * 카메라를 열거나 바꿀 때 LCD 버퍼를 한 번씩 검게 지운다(_lcd_cleared_mask).
+     * NC-150(배율 2.0)과 OV5647(1.0)은 배율이 정확해서 전과 같다.
+ - 영상, 얼굴/보행자/사물 검출, 두 손가락 탭 전환 모두 동작 확인.
+
 == 남은 것 ==
  - "Enqueue URB error" 원인 미확인.
  - Camera(previewTask)/VideoPlayer 의 notifyCoreClosed 를 태스크에서 직접 부르는 문제(Water2D 처럼 lv_async_call 로).

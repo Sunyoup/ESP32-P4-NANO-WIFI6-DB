@@ -18,6 +18,7 @@
 #include "esp_video_device.h"
 #include "esp_video_init.h"
 #include "esp_cache.h"
+#include "driver/jpeg_decode.h"
 #include "esp_timer.h"
 #include "freertos/semphr.h"
 #include "linux/videodev2.h"
@@ -34,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <cmath>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -210,6 +212,23 @@ namespace esp_brookesia::apps
         crop.scale_y = static_cast<float>(dst_h) / static_cast<float>(crop.height);
 
         return crop;
+    }
+
+    // PPA scales in 1/16 steps and truncates the factor, so a cover scale like 800/720 = 1.111 becomes 1.0625
+    // and leaves part of the panel unwritten. Round the scale up to the next 1/16 instead and shrink the crop
+    // window (around its center) to what that scale maps onto the panel. At most a line or two stays unwritten.
+    static void quantizeCropScale(CoverCropConfig &crop, uint32_t dst_w, uint32_t dst_h)
+    {
+        const float need = std::max(crop.scale_x, crop.scale_y);
+        const float scale = std::ceil(need * 16.0f - 0.001f) / 16.0f;
+        const uint32_t new_w = std::min<uint32_t>(crop.width, std::max<uint32_t>(static_cast<uint32_t>(dst_w / scale), 1));
+        const uint32_t new_h = std::min<uint32_t>(crop.height, std::max<uint32_t>(static_cast<uint32_t>(dst_h / scale), 1));
+        crop.offset_x += (crop.width - new_w) / 2;
+        crop.offset_y += (crop.height - new_h) / 2;
+        crop.width = new_w;
+        crop.height = new_h;
+        crop.scale_x = scale;
+        crop.scale_y = scale;
     }
 
     // Draw helpers for the RGB565 LCD frame. They take the frame size explicitly, so the overlay follows the panel.
@@ -577,6 +596,49 @@ namespace esp_brookesia::apps
         return ret;
     }
 
+    // Hardware JPEG decoder for MJPEG USB cameras. Kept until the app closes, so switching sources does not
+    // reallocate it; the output buffer only grows.
+    esp_err_t Camera::prepareJpegDecoder(uint32_t width, uint32_t height)
+    {
+        if (_jpeg_decoder == nullptr) {
+            jpeg_decode_engine_cfg_t engine_cfg = {};
+            engine_cfg.intr_priority = 0;
+            engine_cfg.timeout_ms = 100;
+            ESP_RETURN_ON_ERROR(jpeg_new_decoder_engine(&engine_cfg, &_jpeg_decoder), ESP_UTILS_LOG_TAG,
+                                "Create JPEG decoder failed");
+        }
+
+        // YUV420/422 JPEGs decode in 16x16 blocks, so the output can be padded up to a multiple of 16
+        const size_t need = ALIGN_UP(width, 16) * ALIGN_UP(height, 16) * CAMERA_BYTES_PER_PIXEL;
+        if (_jpeg_out_buffer && _jpeg_out_size >= need) {
+            return ESP_OK;
+        }
+        if (_jpeg_out_buffer) {
+            heap_caps_free(_jpeg_out_buffer);
+            _jpeg_out_buffer = nullptr;
+            _jpeg_out_size = 0;
+        }
+        jpeg_decode_memory_alloc_cfg_t mem_cfg = {};
+        mem_cfg.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER;
+        _jpeg_out_buffer = jpeg_alloc_decoder_mem(need, &mem_cfg, &_jpeg_out_size);
+        ESP_RETURN_ON_FALSE(_jpeg_out_buffer, ESP_ERR_NO_MEM, ESP_UTILS_LOG_TAG, "Allocate JPEG output buffer failed");
+        return ESP_OK;
+    }
+
+    void Camera::releaseJpegDecoder()
+    {
+        if (_jpeg_decoder) {
+            jpeg_del_decoder_engine(_jpeg_decoder);
+            _jpeg_decoder = nullptr;
+        }
+        if (_jpeg_out_buffer) {
+            heap_caps_free(_jpeg_out_buffer);
+            _jpeg_out_buffer = nullptr;
+        }
+        _jpeg_out_size = 0;
+        _source_jpeg = false;
+    }
+
     esp_err_t Camera::openUsbVideoDevice()
     {
 #if CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
@@ -595,28 +657,86 @@ namespace esp_brookesia::apps
             return ESP_FAIL;
         }
 
-        // The preview path takes packed YUV422 (YUYV) from UVC cameras; PPA converts it to the panel format.
-        if (format.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV) {
-            const uint32_t width = format.fmt.pix.width;
-            const uint32_t height = format.fmt.pix.height;
-            memset(&format, 0, sizeof(format));
-            format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            format.fmt.pix.width = width;
-            format.fmt.pix.height = height;
-            format.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
-            if (ioctl(fd, VIDIOC_S_FMT, &format) != 0 || format.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV) {
-                ESP_LOGW(ESP_UTILS_LOG_TAG, "USB camera does not offer YUYV, using the MIPI camera");
-                ::close(fd);
-                return ESP_ERR_NOT_SUPPORTED;
+        // UVC cameras send packed YUV422 (YUYV), which PPA converts directly, or MJPEG, which the hardware
+        // JPEG decoder turns into RGB565 first. The driver accepts only a format/size pair the camera lists,
+        // so pick the largest size (up to 1280x720), preferring YUYV. Log everything it offers.
+        uint32_t best_w = 0;
+        uint32_t best_h = 0;
+        uint32_t jpeg_w = 0;
+        uint32_t jpeg_h = 0;
+        for (uint32_t fi = 0; fi < 16; fi++) {
+            struct v4l2_fmtdesc desc = {};
+            desc.index = fi;
+            desc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            if (ioctl(fd, VIDIOC_ENUM_FMT, &desc) != 0) {
+                break;
+            }
+            const uint32_t pf = desc.pixelformat;
+            for (uint32_t si = 0; si < 32; si++) {
+                struct v4l2_frmsizeenum size = {};
+                size.index = si;
+                size.pixel_format = pf;
+                if (ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &size) != 0) {
+                    break;
+                }
+                if (size.type != V4L2_FRMSIZE_TYPE_DISCRETE) {
+                    continue;
+                }
+                const uint32_t w = size.discrete.width;
+                const uint32_t h = size.discrete.height;
+                ESP_LOGI(ESP_UTILS_LOG_TAG, "USB camera offers %c%c%c%c %" PRIu32 "x%" PRIu32,
+                         (char)(pf & 0xFF), (char)((pf >> 8) & 0xFF), (char)((pf >> 16) & 0xFF), (char)((pf >> 24) & 0xFF), w, h);
+                if (w > 1280 || h > 720) {
+                    continue;
+                }
+                if (pf == V4L2_PIX_FMT_YUYV && w * h > best_w * best_h) {
+                    best_w = w;
+                    best_h = h;
+                } else if (pf == V4L2_PIX_FMT_JPEG && w * h > jpeg_w * jpeg_h) {
+                    jpeg_w = w;
+                    jpeg_h = h;
+                }
             }
         }
+
+        const bool use_jpeg = (best_w == 0);
+        if (use_jpeg) {
+            best_w = jpeg_w;
+            best_h = jpeg_h;
+        }
+        if (best_w == 0) {
+            ESP_LOGW(ESP_UTILS_LOG_TAG, "USB camera offers neither YUYV nor MJPEG, using the MIPI camera");
+            ::close(fd);
+            return ESP_ERR_NOT_SUPPORTED;
+        }
+        const char *fmt_name = use_jpeg ? "MJPEG" : "YUYV";
+
+        if (use_jpeg && prepareJpegDecoder(best_w, best_h) != ESP_OK) {
+            ::close(fd);
+            return ESP_ERR_NO_MEM;
+        }
+
+        memset(&format, 0, sizeof(format));
+        format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        format.fmt.pix.width = best_w;
+        format.fmt.pix.height = best_h;
+        format.fmt.pix.pixelformat = use_jpeg ? V4L2_PIX_FMT_JPEG : V4L2_PIX_FMT_YUYV;
+        if (ioctl(fd, VIDIOC_S_FMT, &format) != 0) {
+            ESP_LOGW(ESP_UTILS_LOG_TAG, "USB camera %s %" PRIu32 "x%" PRIu32 " failed, using the MIPI camera", fmt_name, best_w, best_h);
+            ::close(fd);
+            return ESP_FAIL;
+        }
+        format.fmt.pix.width = best_w;
+        format.fmt.pix.height = best_h;
+        _source_jpeg = use_jpeg;
 
         _video_fd = fd;
         _source_usb = true;
         _camera_width = format.fmt.pix.width;
         _camera_height = format.fmt.pix.height;
-        _camera_buffer_size = _camera_width * _camera_height * 2; // YUYV: 2 bytes per pixel
-        ESP_LOGI(ESP_UTILS_LOG_TAG, "USB camera format: %" PRIu32 "x%" PRIu32 " YUYV", _camera_width, _camera_height);
+        // YUYV: 2 bytes per pixel. MJPEG frames are far smaller; the driver sizes its buffers at 1 byte per pixel.
+        _camera_buffer_size = _camera_width * _camera_height * (use_jpeg ? 1 : 2);
+        ESP_LOGI(ESP_UTILS_LOG_TAG, "USB camera format: %" PRIu32 "x%" PRIu32 " %s", _camera_width, _camera_height, fmt_name);
         return ESP_OK;
 #else
         return ESP_ERR_NOT_SUPPORTED;
@@ -639,6 +759,7 @@ namespace esp_brookesia::apps
     esp_err_t Camera::openMipiVideoDevice()
     {
         _source_usb = false;
+        _source_jpeg = false;
 
         _video_fd = open(ESP_VIDEO_MIPI_CSI_DEVICE_NAME, O_RDONLY);
         if (_video_fd < 0) {
@@ -709,6 +830,7 @@ namespace esp_brookesia::apps
 
     esp_err_t Camera::setupCameraBuffers()
     {
+        _lcd_cleared_mask = 0;
 #ifdef CONFIG_CACHE_L2_CACHE_LINE_SIZE
         _data_cache_line_size = CONFIG_CACHE_L2_CACHE_LINE_SIZE;
 #else
@@ -844,6 +966,7 @@ namespace esp_brookesia::apps
             ::close(_video_fd);
             _video_fd = -1;
         }
+        releaseJpegDecoder();
     }
 
     Camera::TouchGesture Camera::pollTouch()
@@ -1122,23 +1245,61 @@ namespace esp_brookesia::apps
             // The zoom/shift values are tuned for the OV5647 module's lens, not for USB cameras.
             applyCropAdjust(crop, _camera_width, _camera_height, fit_w, fit_h);
         }
+        quantizeCropScale(crop, fit_w, fit_h);
+
+        void *ppa_in = _camera_buffers[v4l2_buf.index];
+        uint32_t ppa_in_w = _camera_width;
+        uint32_t ppa_in_h = _camera_height;
+        if (_source_jpeg) {
+            // MJPEG frame -> RGB565 with the hardware decoder; PPA then rotates and scales the decoded frame.
+            // A broken frame (USB packet loss) is dropped instead of stopping the preview.
+            jpeg_decode_cfg_t decode_cfg = {};
+            decode_cfg.output_format = (CAMERA_BYTES_PER_PIXEL == 2) ? JPEG_DECODE_OUT_FORMAT_RGB565 : JPEG_DECODE_OUT_FORMAT_RGB888;
+            decode_cfg.rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR;
+            decode_cfg.conv_std = JPEG_YUV_RGB_CONV_STD_BT601;
+            uint32_t decoded = 0;
+            esp_err_t dec_ret = ESP_ERR_INVALID_SIZE;
+            if (v4l2_buf.bytesused > 0) {
+                dec_ret = jpeg_decoder_process(_jpeg_decoder, &decode_cfg, static_cast<const uint8_t *>(ppa_in), v4l2_buf.bytesused,
+                                               static_cast<uint8_t *>(_jpeg_out_buffer), _jpeg_out_size, &decoded);
+            }
+            if (dec_ret != ESP_OK) {
+                ESP_LOGD(ESP_UTILS_LOG_TAG, "MJPEG frame dropped (%s, %" PRIu32 " bytes)", esp_err_to_name(dec_ret), v4l2_buf.bytesused);
+                v4l2_buf.m.userptr = (unsigned long)_camera_buffers[v4l2_buf.index];
+                v4l2_buf.length = _camera_buffer_lengths[v4l2_buf.index];
+                return ioctl(_video_fd, VIDIOC_QBUF, &v4l2_buf) == 0 ? ESP_OK : ESP_FAIL;
+            }
+            ppa_in = _jpeg_out_buffer;
+            // The decoder writes 16-pixel padded lines for subsampled JPEGs (no-op for 1280x720, 640x480, ...)
+            ppa_in_w = ALIGN_UP(_camera_width, 16);
+            ppa_in_h = ALIGN_UP(_camera_height, 16);
+        }
 
         ppa_srm_oper_config_t srm_config = {};
-        srm_config.in.buffer = _camera_buffers[v4l2_buf.index];
-        srm_config.in.pic_w = _camera_width;
-        srm_config.in.pic_h = _camera_height;
+        srm_config.in.buffer = ppa_in;
+        srm_config.in.pic_w = ppa_in_w;
+        srm_config.in.pic_h = ppa_in_h;
         srm_config.in.block_w = crop.width;
         srm_config.in.block_h = crop.height;
         srm_config.in.block_offset_x = crop.offset_x;
         srm_config.in.block_offset_y = crop.offset_y;
         srm_config.in.srm_cm = CAMERA_PPA_COLOR_MODE;
-        if (_source_usb) {
+        if (_source_usb && !_source_jpeg) {
             srm_config.in.srm_cm = PPA_SRM_COLOR_MODE_YUV422_YUYV;
             srm_config.in.yuv_range = PPA_COLOR_RANGE_LIMIT;
             srm_config.in.yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601;
             // YUV422 input needs an even block width and x offset
             srm_config.in.block_w &= ~1u;
             srm_config.in.block_offset_x &= ~1u;
+        }
+
+        if (!(_lcd_cleared_mask & (1u << buffer_index))) {
+            // Blank each LCD buffer once per camera source, so lines the scaled frame does not reach stay black
+            // instead of showing an older picture (which flickers as the buffers rotate).
+            const size_t lcd_bytes = ALIGN_UP(display_w * display_h * CAMERA_BYTES_PER_PIXEL, _data_cache_line_size);
+            memset(_lcd_buffers[buffer_index], 0, lcd_bytes);
+            esp_cache_msync(_lcd_buffers[buffer_index], lcd_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+            _lcd_cleared_mask |= 1u << buffer_index;
         }
 
         srm_config.out.buffer = _lcd_buffers[buffer_index];
@@ -1201,6 +1362,7 @@ namespace esp_brookesia::apps
 
         const int old_fd = _video_fd;
         const bool old_usb = _source_usb;
+        const bool old_jpeg = _source_jpeg;
         const uint32_t old_w = _camera_width;
         const uint32_t old_h = _camera_height;
         const size_t old_size = _camera_buffer_size;
@@ -1215,6 +1377,7 @@ namespace esp_brookesia::apps
                      old_usb ? "MIPI" : "USB", old_usb ? "USB" : "MIPI");
             _video_fd = old_fd;
             _source_usb = old_usb;
+            _source_jpeg = old_jpeg;
             _camera_width = old_w;
             _camera_height = old_h;
             _camera_buffer_size = old_size;
