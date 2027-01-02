@@ -856,6 +856,39 @@ Waveshare ESP32-P4-WIFI6-Touch-LCD-7B factory 펌웨어의 ai-agent 는 다른 �
      * NC-150(배율 2.0)과 OV5647(1.0)은 배율이 정확해서 전과 같다.
  - 영상, 얼굴/보행자/사물 검출, 두 손가락 탭 전환 모두 동작 확인.
 
+== USB 허브를 거쳐 USB 카메라 쓰기 (usb-hub 브랜치) ==
+ - sdkconfig.defaults 에 CONFIG_USB_HOST_HUBS_SUPPORTED=y (USB_HOST_HUB_MULTI_LEVEL 은 기본 y). 바꾼 뒤 빌드가 10분 넘게 걸림.
+ - ESP32-USB-720(full-speed) 으로 허브 3개 시험
+     1. 다이소 4포트 USB 2.0 허브(2~3천원): 동작. 1280x720 MJPEG, 오류 없음.
+        드라이버는 HS 허브 뒤 FS 장치를 거부하므로, 이 허브는 FS 로 붙는 것으로 보인다(로그로 허브 속도는 확인 못 함).
+     2. 20년 된 허브: Camera 앱을 열면 cyan 화면 후 리셋. 전원 문제가 아니라 USB 드라이버 abort:
+          managed_components/espressif__usb/src/ext_port.c line 489, hub_request_cb(...) 실패 -> abort
+        (리셋 때 CH343 시리얼도 끊겨서 처음엔 로그가 안 남았다. 끊겨도 다시 여는 캡처 스크립트로 잡음)
+        usb 1.7.0 변경 내역에 비슷한 External Port Driver assertion 수정이 있다(esp-usb #677). 이 허브는 포기.
+     3. AliExpress 복합 허브(USB 3.0/2.0 + Type-C + TF 슬롯): 리셋은 없지만 카메라 인식 안 됨 -> CSI 로 넘어감.
+          E HUB: Connected device is FS, transaction translator (TT) is not supported
+          W EXT_PORT: Port3 disabled while connected
+        안의 USB 2.0 허브 칩이 HS 로 붙어서, FS 카메라에 필요한 TT(split 전송)를 드라이버가 지원하지 않는다.
+ - TT 지원: P4 하드웨어는 SPLIT 을 지원하지만 espressif/usb 1.6.1, 최신 1.7.0, esp-usb master 모두 TT 미지원.
+ - 우회 시도: P4 USB 를 FS 전용(fsls_only)으로 돌리면 HS 허브도 FS 로 붙어 TT 가 필요 없다.
+   esp_video 는 fsls_only 를 못 넘기므로 Camera 앱이 usb_host_install 을 직접 하고(init_usb_host_lib=false),
+   usb_host_lib_handle_events 태스크도 직접 돌린다(Camera.cpp, CAMERA_USB_FSLS_ONLY=1, CMake 에 espressif__usb).
+   결과: IDF 6.1 의 USB DWC HAL 에 해당 설정이 없어서 ESP_ERR_NOT_SUPPORTED
+     "FS/LS-only host requires ESP-IDF with USB DWC HAL configuration support"
+   -> 코드가 자동으로 HS 로 다시 설치한다(동작에 해 없음). 나중 IDF 에서 지원되면 그대로 켜진다.
+   이 모드가 켜지면 HS 카메라(NC-150 등)도 FS(12Mbps)로 제한되니 주의.
+ - 결론: FS 카메라는 직접 꽂거나 다이소 허브처럼 FS 로 붙는 허브를 쓴다.
+ - 참고 보드
+     * ESP32-P4-Module-DEV-KIT: 보드에 CH334F(HS, USB 2.0) 허브 + FSUSB42 스위치(허브/직결 선택, USB_SEL)와
+       P4 의 FS 컨트롤러에 연결된 "USB1.1 Type-C" 포트가 따로 있다. CH334F 는 HS 라 같은 TT 문제가 예상되고,
+       USB1.1 포트(peripheral_map 으로 FS 컨트롤러 선택)에 허브를 달면 TT 없이 될 가능성이 있다(미시험).
+     * 새로 주문한 ESP32-P4-WIFI6-DB-POE-ETH(/data/MCUWorld/ESP32Boards/ESP32-P4-WIFI6-DB-POE-ETH/):
+       내장 허브 없음. HS USB 2.0 Host 포트 하나(과전류 보호). USB1.1 포트 없음. IP101 이더넷 PHY + PoE 있음.
+       교체하면 BSP 핀 설정을 새 회로도와 비교할 것.
+ - HID(키보드/마우스/PS4·PS5 컨트롤러)는 나중에: usb_host_hid 추가 + USB 호스트 설치를 시작 시점으로 옮겨야 함.
+   키보드/마우스는 대개 LS 라 HS 허브에서는 안 되고, FS 허브 뒤 LS 장치도 실패할 수 있다(esp-usb #689, P4).
+
 == 남은 것 ==
  - "Enqueue URB error" 원인 미확인.
  - Camera(previewTask)/VideoPlayer 의 notifyCoreClosed 를 태스크에서 직접 부르는 문제(Water2D 처럼 lv_async_call 로).
+ - espressif/usb 1.7.0 으로 올리기(허브 관련 수정 포함). USB HID 장치 지원.

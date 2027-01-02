@@ -40,6 +40,16 @@
 #include <unistd.h>
 
 #if CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
+#include "usb/usb_host.h"
+
+// Run the USB OTG port as a Full/Low-Speed only host. A Full-Speed camera (e.g. ESP32-USB-720) behind a
+// High-Speed hub needs the hub's transaction translator (split transactions), which the USB Host Library
+// does not support yet ("transaction translator (TT) is not supported"); with a Full-Speed root port the hub
+// runs at Full Speed too and no TT is needed. High-Speed cameras are then limited to Full Speed (12 Mbit/s).
+#ifndef CAMERA_USB_FSLS_ONLY
+#define CAMERA_USB_FSLS_ONLY 1
+#endif
+
 // esp_video's ESP_VIDEO_USB_UVC_DEVICE_NAME() declares this array inside a statement expression, which
 // inside a C++ namespace would name a namespaced (mangled) symbol. Declare it once here with C linkage.
 extern "C" const char *esp_video_usb_uvc_device_name[];
@@ -560,8 +570,35 @@ namespace esp_brookesia::apps
         };
 
 #if CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
-        // USB UVC camera on the high-speed USB OTG port. esp_video installs the USB host library.
-        // A missing MIPI sensor is not an error for esp_video_init, so both sources can be set up together.
+        // USB UVC camera on the USB OTG port. The app installs the USB Host Library itself (esp_video cannot pass
+        // fsls_only), see CAMERA_USB_FSLS_ONLY. A missing MIPI sensor is not an error for esp_video_init, so both
+        // sources can be set up together.
+        static bool usb_host_installed = false;
+        if (!usb_host_installed) {
+            usb_host_config_t host_config = {};
+            host_config.skip_phy_setup = false;
+            host_config.intr_flags = ESP_INTR_FLAG_LEVEL1;
+            host_config.peripheral_map = 0;
+            host_config.fsls_only = CAMERA_USB_FSLS_ONLY;
+            esp_err_t usb_ret = usb_host_install(&host_config);
+            if (usb_ret == ESP_ERR_NOT_SUPPORTED && host_config.fsls_only) {
+                ESP_LOGW(ESP_UTILS_LOG_TAG, "USB Full-Speed only mode not supported, using High-Speed");
+                host_config.fsls_only = false;
+                usb_ret = usb_host_install(&host_config);
+            }
+            ESP_RETURN_ON_ERROR(usb_ret, ESP_UTILS_LOG_TAG, "USB Host install failed");
+            // The library needs its event loop running for the lifetime of the host (devices, hubs, reconnects)
+            BaseType_t created = xTaskCreatePinnedToCore([](void *) {
+                while (true) {
+                    uint32_t event_flags = 0;
+                    usb_host_lib_handle_events(portMAX_DELAY, &event_flags);
+                }
+            }, "usb_lib", 4096, nullptr, 11, nullptr, tskNO_AFFINITY);
+            ESP_RETURN_ON_FALSE(created == pdTRUE, ESP_ERR_NO_MEM, ESP_UTILS_LOG_TAG, "USB Host task create failed");
+            usb_host_installed = true;
+            ESP_LOGI(ESP_UTILS_LOG_TAG, "USB Host installed (%s)", host_config.fsls_only ? "Full-Speed only" : "High-Speed");
+        }
+
         static const esp_video_init_usb_uvc_config_t usb_uvc_config = {
             .uvc = {
                 .uvc_dev_num = 1,
@@ -570,7 +607,7 @@ namespace esp_brookesia::apps
                 .task_affinity = -1,
             },
             .usb = {
-                .init_usb_host_lib = true,
+                .init_usb_host_lib = false,    // installed above
                 .peripheral_map = 0,
                 .task_stack = 4096,
                 .task_priority = 11,

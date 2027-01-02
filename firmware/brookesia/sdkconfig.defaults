@@ -128,3 +128,5 @@ CONFIG_UVC_CHECK_PAYLOAD_HEADER_EOH=n
 CONFIG_USB_UVC_VIDEO_DEVICE_URB_SIZE=49152
 # Opening the UVC device waits this long when no USB camera is attached, before falling back to MIPI
 CONFIG_USB_UVC_INIT_TIMEOUT_MS=1500
+# External USB hubs (a camera behind a hub on the USB OTG port)
+CONFIG_USB_HOST_HUBS_SUPPORTED=y
